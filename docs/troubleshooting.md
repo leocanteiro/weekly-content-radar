@@ -5,17 +5,17 @@ Quick reference for the failures you'll actually hit.
 ## Perplexity returns 401 / "invalid API key"
 
 Verify the key at <https://www.perplexity.ai/settings/api>. Note that
-Perplexity keys start with `pplx-`. If you set `Bearer ${KEY}` and the
-key has the prefix, the workflow already handles it correctly — just
-make sure the env var has only the key, no `Bearer ` prefix.
+Perplexity keys start with `pplx-`. The workflow sends the auth header
+as `Bearer {{ $env.PERPLEXITY_API_KEY }}`, so make sure the env var
+contains only the key (no `Bearer ` prefix).
 
-## Claude returns "Unexpected token" in Parse + Split
+## Claude returns "Unexpected token" in Parse Opportunities or Parse Copy
 
-**Cause:** Claude wrapped the output in markdown fences or prepended an
-explanation.
+**Cause:** Claude wrapped the output in markdown fences or prepended
+an explanation.
 
-**Fix:** The Parse node already strips fences. If you still see this
-error, log the raw text:
+**Fix:** Both Parse nodes already strip ` ```json ` fences as fallback.
+If you still see this error, log the raw text:
 
 ```javascript
 console.log('Raw Claude output:', rawText);
@@ -25,6 +25,34 @@ Inspect the n8n execution view. Usually the model returned an
 explanation like "Here are the 3 opportunities:" before the JSON. Fix
 by tightening the system prompt — add: `Do NOT prefix or suffix the
 JSON with any explanation.`
+
+## Sheets — Read Recent Topics returns nothing on first run
+
+That's expected. The sheet has no data rows yet. The workflow handles
+this:
+
+- The Sheets node has `alwaysOutputData: true` so it doesn't error.
+- Build Extract Body checks `recentTitles.length` and skips the
+  AVOID block when empty.
+
+The radar self-bootstraps after week 1.
+
+## Sheets — Append Log fails with "missing column"
+
+**Cause:** The sheet's headers don't match exactly what the Build Log
+Rows node emits.
+
+**Fix:** Open `Runs Log` and verify A1:R1 contains these headers, in
+this exact order, case-sensitive:
+
+```
+Timestamp, Run ID, Niche, Language, Platform, Opp #, Title, Headline,
+Audience, Why Now, Caption, Hashtags, Image Prompt, Image URL,
+Next Step, Tokens In, Tokens Out, Status
+```
+
+The Sheets node uses `autoMapInputData` — it matches by column name,
+not position. A typo in any header breaks the append.
 
 ## Empty opportunities array
 
@@ -43,21 +71,26 @@ couldn't find 3 distinct opportunities.
 ## fal.ai returns `{"detail": "Unauthorized"}`
 
 The auth header format is `Key <your-key>` (literal "Key " prefix).
-The workflow already sets this, so the error means the key itself is
-wrong. Verify at <https://fal.ai/dashboard/keys>.
+The workflow already sets this via the `httpHeaderAuth` credential, so
+the error means the key itself is wrong. Verify at
+<https://fal.ai/dashboard/keys>.
 
 ## fal.ai returns a safety-checker error
 
-**Cause:** Image prompt triggered Flux's safety filter. Common with
-prompts that mention real people, weapons, or explicit themes — none
-of which should appear for pet-care, but you might hit it for other
-niches.
+**Cause:** Image prompt triggered the model's safety filter. Common
+with prompts that mention real people, weapons, or explicit themes —
+none of which should appear for pet-care, but you might hit it for
+other niches.
 
-**Fix:** Add to the **Write Copy** system prompt:
+**Fix:** The Write Copy system prompt already has a BRAND SAFETY rule
+that prohibits real brand names, logos, copyrighted characters and
+real people. If you still hit safety blocks for a specific niche,
+tighten further:
 
 ```
-The image_prompt must not reference real people, weapons, violence,
-explicit content, or copyrighted characters.
+The image_prompt must not reference weapons, violence, explicit
+content, controversial public figures, or any politically sensitive
+themes.
 ```
 
 ## Email sends but images are broken
@@ -66,7 +99,7 @@ explicit content, or copyrighted characters.
 sits unread for a day, the images expire.
 
 **Fix (minor):** download the image during the run and re-host on a
-permanent CDN. Use the [`n8n-apps-script-bridge`](https://github.com/leocanteiro/n8n-apps-script-bridge)
+permanent CDN. Use the [n8n-apps-script-bridge](https://github.com/leocanteiro/n8n-apps-script-bridge)
 pattern to push to Drive + imgbb.
 
 For a weekly digest opened the same day, this isn't usually a problem.
@@ -75,9 +108,8 @@ For a weekly digest opened the same day, this isn't usually a problem.
 
 **Cause:** Extract step returned three near-duplicate opportunities.
 
-**Fix:** The system prompt for the Extract step already says "DIFFERENT
-from each other in angle/audience". If you still see duplicates,
-strengthen it:
+**Fix:** The system prompt for Extract already says "DIFFERENT from
+each other in angle/audience". If you still see duplicates, strengthen:
 
 ```
 Each opportunity must serve a DIFFERENT audience segment. If two
@@ -85,9 +117,22 @@ opportunities target overlapping audiences, drop one and find another
 from the search results.
 ```
 
+## All three "next steps" cluster on the same day or format
+
+**Cause:** Slot hints in Build Copy Body aren't being applied. Check
+the node's output — each iteration should receive a different `slotHint`
+based on `idx`.
+
+If the hints are firing but Claude is ignoring them, tighten by making
+the format explicit in the user message:
+
+```
+You MUST suggest a {{ format }} on {{ specificDay }} at {{ specificTime }}.
+```
+
 ## I want to swap the email destination for Slack
 
-Replace the **Send Email Digest** node with a **Slack** node. The
+Replace the **Gmail — Send Digest** node with a **Slack** node. The
 HTML body won't render, so adjust the Aggregate node to also build a
 plain-text version and use that for Slack.
 
@@ -95,5 +140,23 @@ plain-text version and use that for Slack.
 
 The HTML template in the Aggregate node has user-facing strings
 (`OPPORTUNITY`, `Audience:`, `Why now:`, `Strategist notes`,
-`3 oportunidades pra essa semana`, `Generated by`). Search for them in
-the node's JS and translate. They aren't part of any prompt.
+`📌 Next step`, `Sources:`, `Generated by`). Search for them in the
+node's JS and translate. They aren't part of any prompt.
+
+## The radar keeps suggesting the same trend across multiple weeks
+
+**Cause:** The `Sheets — Read Recent Topics` node didn't find the past
+titles, so the AVOID block isn't being injected.
+
+**Diagnosis:** Open the Build Extract Body node's input — is the
+upstream Sheets read returning rows? If not:
+
+1. Confirm `SHEET_ID` env var matches the sheet
+2. Confirm the tab is named exactly `Runs Log`
+3. Confirm the credential has access to that specific sheet
+4. Confirm previous runs actually wrote rows (check the bottom of the
+   sheet manually)
+
+If the data is there but the AVOID block doesn't appear in the user
+message, log `recentTitles.length` from the Build Extract Body Code
+node to confirm it's reading.

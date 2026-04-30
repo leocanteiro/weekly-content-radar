@@ -1,5 +1,5 @@
 {
-  "name": "Weekly Content Radar (Pet Care demo)",
+  "name": "Weekly Content Radar",
   "nodes": [
     {
       "parameters": {
@@ -25,14 +25,22 @@
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
-            { "name": "Authorization", "value": "=Bearer {{ $env.PERPLEXITY_API_KEY }}" },
-            { "name": "Content-Type", "value": "application/json" }
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.PERPLEXITY_API_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
           ]
         },
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={\n  \"model\": \"sonar\",\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"You are a market researcher. Surface the most relevant trends, viral moments, product launches and consumer behavior shifts from the past 7 days for the niche provided. Be specific. Cite sources.\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Niche: {{ $env.RADAR_NICHE || 'pet care, dog products, cat products, pet wellness' }}\\n\\nReturn the 8 most relevant signals from the past week. For each: a one-sentence summary and why it matters for a content team.\"\n    }\n  ]\n}",
-        "options": {}
+        "jsonBody": "={\n  \"model\": \"sonar\",\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"You are a market researcher. Surface the most relevant trends, viral moments, product launches and consumer behavior shifts from the past 7 days for the niche provided. Be specific. Cite sources.\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Niche: {{ $env.RADAR_NICHE || 'pet care, dog products, cat products, pet wellness' }}\\n\\nReturn the 8 most relevant signals from the past week. For each: a one-sentence summary and why it matters for a content team.\"\n    }\n  ],\n  \"search_recency_filter\": \"week\",\n  \"return_citations\": true,\n  \"web_search_options\": {\n    \"search_context_size\": \"high\"\n  }\n}",
+        "options": {
+          "timeout": 180000
+        }
       },
       "id": "perplexity-search",
       "name": "Perplexity — Weekly Scan",
@@ -42,129 +50,259 @@
     },
     {
       "parameters": {
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $env.SHEET_ID }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Runs Log",
+          "mode": "name"
+        },
+        "options": {}
+      },
+      "id": "sheets-read-recent",
+      "name": "Sheets — Read Recent Topics",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [570, 320],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets OAuth2"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build the Claude 'extract opportunities' body in JS so newlines/quotes\n// from Perplexity's output get escaped properly via JSON.stringify().\n//\n// Three signals enriched into the prompt:\n//  1. Perplexity content (last 7 days web scan)\n//  2. Citations (numbered list — Claude returns indices in `sources` field)\n//  3. Recent topics from the Sheets log (avoid repeating)\n\nconst perplexity = $('Perplexity — Weekly Scan').first().json;\nconst perplexityContent = perplexity.choices[0].message.content;\nconst citations = Array.isArray(perplexity.citations) ? perplexity.citations : [];\n\n// Pull last 12 titles (~4 weeks × 3 opps) from the Sheets log to avoid repeats.\nconst sheetsRows = $input.all().map(r => r.json).filter(r => r && r.Title);\nconst recentTitles = sheetsRows\n  .sort((a, b) => new Date(b.Timestamp || 0).getTime() - new Date(a.Timestamp || 0).getTime())\n  .slice(0, 12)\n  .map(r => r.Title);\n\nconst niche = $env.RADAR_NICHE || 'pet care, dog products, cat products, pet wellness';\n\nconst systemPrompt = [\n  'You are a content strategist. Given recent web search results about a niche, identify the TOP 3 content opportunities a marketing team should act on this week.',\n  '',\n  'Return ONLY a JSON object (no markdown fences, no prose) with this shape:',\n  '{',\n  '  \"opportunities\": [',\n  '    { \"title\": string (max 10 words, hook-driven),',\n  '      \"angle\": string (1 sentence — the unique narrative angle),',\n  '      \"audience\": string (1 short phrase — who this resonates with),',\n  '      \"why_now\": string (1 sentence — why this is timely THIS week),',\n  '      \"sources\": array of integers — indices (1-based) from the CITATIONS list below that ground this opportunity. Pick 1-3 most relevant. }',\n  '  ]',\n  '}',\n  '',\n  'Rules:',\n  '- Pick opportunities that are DIFFERENT from each other in angle/audience.',\n  '- Avoid generic topics — be specific.',\n  \"- Don't pick anything older than 7 days.\",\n  '- DO NOT REPEAT topics from the AVOID list (if provided).',\n  '- Each opportunity must reference at least 1 citation index in `sources` (and at most 3).',\n  '- Output must be a single parseable JSON object.',\n].join('\\n');\n\nconst citationsBlock = citations.length\n  ? `\\n\\nCITATIONS (use these indices in the \"sources\" field):\\n${citations.map((url, i) => `[${i + 1}] ${url}`).join('\\n')}`\n  : '';\n\nconst avoidBlock = recentTitles.length\n  ? `\\n\\nAVOID — topics already covered in the last 4 weeks (do NOT repeat):\\n${recentTitles.map(t => `- ${t}`).join('\\n')}`\n  : '';\n\nconst userMessage = `NICHE: ${niche}\\n\\nWEEKLY SIGNALS (from web search):\\n\\n${perplexityContent}${citationsBlock}${avoidBlock}\\n\\nReturn the 3 best opportunities as JSON.`;\n\nconst body = {\n  model: 'claude-sonnet-4-20250514',\n  max_tokens: 1500,\n  system: systemPrompt,\n  messages: [{ role: 'user', content: userMessage }],\n};\n\nreturn [{\n  json: {\n    claudeBody: JSON.stringify(body),\n    citations,\n    recentTopicsCount: recentTitles.length,\n  },\n}];"
+      },
+      "id": "build-extract-body",
+      "name": "Code — Build Extract Body",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 320]
+    },
+    {
+      "parameters": {
         "method": "POST",
         "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
-            { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
             { "name": "anthropic-version", "value": "2023-06-01" },
             { "name": "content-type", "value": "application/json" }
           ]
         },
         "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={\n  \"model\": \"claude-sonnet-4-20250514\",\n  \"max_tokens\": 1500,\n  \"system\": \"You are a content strategist. Given recent web search results about a niche, identify the TOP 3 content opportunities a marketing team should act on this week.\\n\\nReturn ONLY a JSON object (no markdown fences, no prose) with this shape:\\n{\\n  \\\"opportunities\\\": [\\n    { \\\"title\\\": string (max 10 words, hook-driven),\\n      \\\"angle\\\": string (1 sentence — the unique narrative angle),\\n      \\\"audience\\\": string (1 short phrase — who this resonates with),\\n      \\\"why_now\\\": string (1 sentence — why this is timely THIS week) }\\n  ]\\n}\\n\\nRules:\\n- Pick opportunities that are DIFFERENT from each other in angle/audience.\\n- Avoid generic topics — be specific.\\n- Don't pick anything older than 7 days.\\n- Output must be a single parseable JSON object.\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"NICHE: {{ $env.RADAR_NICHE || 'pet care, dog products, cat products, pet wellness' }}\\n\\nWEEKLY SIGNALS (from web search):\\n\\n{{ $json.choices[0].message.content }}\\n\\nReturn the 3 best opportunities as JSON.\"\n    }\n  ]\n}",
-        "options": {}
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.claudeBody }}",
+        "options": {
+          "timeout": 180000
+        }
       },
       "id": "claude-extract",
       "name": "Claude — Extract Top 3",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [680, 320]
+      "position": [900, 320],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_YOUR_CLAUDE_CREDENTIAL_ID",
+          "name": "Claude API (httpHeaderAuth: x-api-key)"
+        }
+      }
     },
     {
       "parameters": {
-        "jsCode": "// Parse Claude's JSON response and split into individual items so the\n// next nodes process each opportunity in turn.\nconst rawText = $input.first().json.content[0].text;\n\nlet parsed;\ntry {\n  parsed = JSON.parse(rawText);\n} catch (e) {\n  const cleaned = rawText.replace(/```json\\s*|```\\s*/g, '').trim();\n  parsed = JSON.parse(cleaned);\n}\n\nif (!parsed.opportunities || !Array.isArray(parsed.opportunities)) {\n  throw new Error('Expected { opportunities: [...] } from Claude. Got: ' + rawText.slice(0, 200));\n}\n\nreturn parsed.opportunities.map((opp, idx) => ({\n  json: {\n    index: idx + 1,\n    title: opp.title,\n    angle: opp.angle,\n    audience: opp.audience,\n    whyNow: opp.why_now,\n  },\n}));"
+        "jsCode": "// Parse Claude's JSON response, split into individual items, and resolve\n// the citation indices Claude returned into actual URLs.\nconst rawText = $input.first().json.content[0].text;\n\nlet parsed;\ntry {\n  parsed = JSON.parse(rawText);\n} catch (e) {\n  const cleaned = rawText.replace(/```json\\s*|```\\s*/g, '').trim();\n  parsed = JSON.parse(cleaned);\n}\n\nif (!parsed.opportunities || !Array.isArray(parsed.opportunities)) {\n  throw new Error('Expected { opportunities: [...] } from Claude. Got: ' + rawText.slice(0, 200));\n}\n\nconst citations = $('Code — Build Extract Body').first().json.citations || [];\n\nreturn parsed.opportunities.map((opp, idx) => {\n  const sourceIndices = Array.isArray(opp.sources) ? opp.sources : [];\n  const sourceUrls = sourceIndices\n    .map(i => citations[i - 1])\n    .filter(Boolean);\n  return {\n    json: {\n      index: idx + 1,\n      title: opp.title,\n      angle: opp.angle,\n      audience: opp.audience,\n      whyNow: opp.why_now,\n      sources: sourceUrls,\n    },\n  };\n});"
       },
       "id": "parse-opportunities",
       "name": "Parse + Split Opportunities",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [900, 320]
+      "position": [1120, 320]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build a Claude 'write copy' body for EACH opportunity (3 in, 3 out).\nconst platform = $env.RADAR_PLATFORM || 'Instagram';\nconst tone = $env.RADAR_TONE || 'casual and warm';\nconst language = $env.RADAR_LANGUAGE || 'pt-BR';\n\nconst systemPrompt = [\n  'You are a senior copywriter. Generate ready-to-publish content for the given opportunity in the requested tone, platform and language.',\n  '',\n  'Return ONLY a JSON object (no markdown fences, no prose) with these keys:',\n  '- headline (string, max 8 words, hook-driven)',\n  '- caption (string, 2-3 sentences sized for the target platform)',\n  '- hashtags (array of EXACTLY 5 strings, each starting with #)',\n  '- image_prompt (string, visual prompt for an AI image generator: specify subject, style, mood, lighting; produce a hero/lifestyle image that visualizes the topic. NO text overlays — just a clean photo-like scene.)',\n  '- next_step (string, ONE concrete actionable suggestion in the post language for the marketing team — e.g. \"Postar no feed quinta-feira 18h\", \"Reels com depoimento de tutor na sexta\", \"Stories com enquete na segunda\". Be specific about format + day + time.)',\n  '',\n  'Rules:',\n  '- Match the requested tone precisely.',\n  '- Write the text in the requested language.',\n  '- The image_prompt must be in English regardless of the post language (image models work best in English).',\n  '- BRAND SAFETY: image_prompt must NOT mention real brand names, logos, trademarked products, copyrighted characters or real people. Use generic descriptors instead (e.g. \"shopping bags\" not \"Amazon bags\", \"streaming app on phone\" not \"Netflix\", \"sneaker\" not \"Nike\").',\n  '- Output must be a single parseable JSON object.',\n].join('\\n');\n\n// Distribute next_step across the week with VARIED format and time so the\n// 3 opps don't end up as 'three Reels at 19h'.\nconst slotHints = [\n  'FORMAT: Reels (short video, max 60s). DAY: Monday or Tuesday (early week, building momentum). TIME: evening 18h-21h (peak Instagram audience). Be specific about angle/hook.',\n  'FORMAT: Stories with poll, quiz, or Q&A (interactive, 24h ephemeral). DAY: Wednesday or Thursday (mid-week engagement). TIME: lunch 12h-14h (quick consumption window). Pick the interactive element specifically.',\n  'FORMAT: Feed post — single image OR carousel of 3-5 slides (educational / shareable). DAY: Friday, Saturday or Sunday (late week). TIME: morning 10h-11h or evening 19h-20h. Specify which.',\n];\n\nreturn $input.all().map((item, idx) => {\n  const opp = item.json;\n  const slotHint = slotHints[idx] || slotHints[0];\n  const userMessage = `OPPORTUNITY\\n\\nTitle: ${opp.title}\\nAngle: ${opp.angle}\\nAudience: ${opp.audience}\\nWhy now: ${opp.whyNow}\\n\\nPLATFORM: ${platform}\\nTONE: ${tone}\\nLANGUAGE: ${language}\\n\\nSCHEDULING HINT: This is opportunity ${idx + 1} of 3 in this week's digest. ${slotHint} Within that range, pick the specific day + time that best fits the content type (Reels work well in evenings, Stories work well during lunch).\\n\\nGenerate the JSON now.`;\n  const body = {\n    model: 'claude-sonnet-4-20250514',\n    max_tokens: 1000,\n    system: systemPrompt,\n    messages: [{ role: 'user', content: userMessage }],\n  };\n  return { json: { ...opp, claudeBody: JSON.stringify(body) } };\n});"
+      },
+      "id": "build-copy-body",
+      "name": "Code — Build Copy Body",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1340, 320]
     },
     {
       "parameters": {
         "method": "POST",
         "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
-            { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
             { "name": "anthropic-version", "value": "2023-06-01" },
             { "name": "content-type", "value": "application/json" }
           ]
         },
         "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={\n  \"model\": \"claude-sonnet-4-20250514\",\n  \"max_tokens\": 800,\n  \"system\": \"You are a senior copywriter. Generate ready-to-publish content for the given opportunity in the requested tone, platform and language.\\n\\nReturn ONLY a JSON object (no markdown fences, no prose) with these keys:\\n- headline (string, max 8 words, hook-driven)\\n- caption (string, 2-3 sentences sized for the target platform)\\n- hashtags (array of EXACTLY 5 strings, each starting with #)\\n- image_prompt (string, visual prompt for an AI image generator: specify subject, style, mood, lighting; produce a hero image that visualizes the headline)\\n\\nRules:\\n- Match the requested tone precisely.\\n- Write the text in the requested language.\\n- The image_prompt must be in English regardless of the post language (image models work best in English).\\n- Output must be a single parseable JSON object.\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"OPPORTUNITY\\n\\nTitle: {{ $json.title }}\\nAngle: {{ $json.angle }}\\nAudience: {{ $json.audience }}\\nWhy now: {{ $json.whyNow }}\\n\\nPLATFORM: {{ $env.RADAR_PLATFORM || 'Instagram' }}\\nTONE: {{ $env.RADAR_TONE || 'casual and warm' }}\\nLANGUAGE: {{ $env.RADAR_LANGUAGE || 'pt-BR' }}\\n\\nGenerate the JSON now.\"\n    }\n  ]\n}",
-        "options": {}
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.claudeBody }}",
+        "options": {
+          "timeout": 180000
+        }
       },
       "id": "claude-copy",
       "name": "Claude — Write Copy",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [1140, 320]
+      "position": [1560, 320],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_YOUR_CLAUDE_CREDENTIAL_ID",
+          "name": "Claude API (httpHeaderAuth: x-api-key)"
+        }
+      }
     },
     {
       "parameters": {
-        "jsCode": "// Parse Claude's copy JSON and forward original opportunity context.\nconst rawText = $input.first().json.content[0].text;\nlet copy;\ntry {\n  copy = JSON.parse(rawText);\n} catch (e) {\n  const cleaned = rawText.replace(/```json\\s*|```\\s*/g, '').trim();\n  copy = JSON.parse(cleaned);\n}\n\n// Pull the matching opportunity by index from the upstream split node.\nconst splitItems = $('Parse + Split Opportunities').all();\nconst myIndex = $itemIndex;\nconst opp = splitItems[myIndex].json;\n\nreturn [{\n  json: {\n    ...opp,\n    headline: copy.headline,\n    caption: copy.caption,\n    hashtags: copy.hashtags,\n    imagePrompt: copy.image_prompt,\n  },\n}];"
+        "jsCode": "// Parse each Claude copy response and merge with the original opportunity\n// context. 3 in, 3 out.\nconst splitItems = $('Parse + Split Opportunities').all();\n\nreturn $input.all().map((item, idx) => {\n  const rawText = item.json.content[0].text;\n  let copy;\n  try {\n    copy = JSON.parse(rawText);\n  } catch (e) {\n    const cleaned = rawText.replace(/```json\\s*|```\\s*/g, '').trim();\n    copy = JSON.parse(cleaned);\n  }\n  const opp = splitItems[idx].json;\n  return {\n    json: {\n      ...opp,\n      headline: copy.headline,\n      caption: copy.caption,\n      hashtags: copy.hashtags,\n      imagePrompt: copy.image_prompt,\n      nextStep: copy.next_step,\n    },\n  };\n});"
       },
       "id": "parse-copy",
       "name": "Parse Copy",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [1360, 320]
+      "position": [1780, 320]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build a fal.ai (Nano Banana 2) body for EACH opportunity (3 in, 3 out).\nreturn $input.all().map(item => {\n  const opp = item.json;\n  const body = {\n    prompt: opp.imagePrompt,\n    num_images: 1,\n    output_format: 'png',\n    aspect_ratio: '1:1',\n  };\n  return { json: { ...opp, falBody: JSON.stringify(body) } };\n});"
+      },
+      "id": "build-image-body",
+      "name": "Code — Build Image Body",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2000, 320]
     },
     {
       "parameters": {
         "method": "POST",
-        "url": "https://fal.run/fal-ai/flux/schnell",
+        "url": "https://fal.run/fal-ai/nano-banana-2",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "sendHeaders": true,
         "headerParameters": {
           "parameters": [
-            { "name": "Authorization", "value": "=Key {{ $env.FAL_API_KEY }}" },
             { "name": "Content-Type", "value": "application/json" }
           ]
         },
         "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={\n  \"prompt\": \"{{ $json.imagePrompt }}\",\n  \"image_size\": \"square_hd\",\n  \"num_images\": 1,\n  \"enable_safety_checker\": true\n}",
-        "options": {}
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.falBody }}",
+        "options": {
+          "timeout": 120000
+        }
       },
       "id": "falai-image",
-      "name": "fal.ai — Generate Image",
+      "name": "fal.ai — Nano Banana 2",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [1580, 320]
+      "position": [2220, 320],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_WITH_YOUR_FAL_CREDENTIAL_ID",
+          "name": "fal.ai (httpHeaderAuth: Authorization=Key <KEY>)"
+        }
+      }
     },
     {
       "parameters": {
-        "jsCode": "// Bundle each opportunity into a single 'card' object ready for email rendering.\nconst img = $input.first().json;\nconst copy = $('Parse Copy').itemMatching($itemIndex).json;\n\nreturn [{\n  json: {\n    index: copy.index,\n    title: copy.title,\n    angle: copy.angle,\n    audience: copy.audience,\n    whyNow: copy.whyNow,\n    headline: copy.headline,\n    caption: copy.caption,\n    hashtags: copy.hashtags,\n    imageUrl: img.images && img.images[0] ? img.images[0].url : '',\n    imagePrompt: copy.imagePrompt,\n  },\n}];"
+        "jsCode": "// Bundle each opportunity + its generated image into a 'card' (3 in, 3 out).\nconst parseItems = $('Parse Copy').all();\n\nreturn $input.all().map((item, idx) => {\n  const img = item.json;\n  const copy = parseItems[idx].json;\n  return {\n    json: {\n      index: copy.index,\n      title: copy.title,\n      angle: copy.angle,\n      audience: copy.audience,\n      whyNow: copy.whyNow,\n      headline: copy.headline,\n      caption: copy.caption,\n      hashtags: copy.hashtags,\n      imageUrl: img.images && img.images[0] ? img.images[0].url : '',\n      imagePrompt: copy.imagePrompt,\n      nextStep: copy.nextStep,\n      sources: copy.sources || [],\n    },\n  };\n});"
       },
       "id": "build-card",
       "name": "Build Card",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [1800, 320]
+      "position": [2440, 320]
     },
     {
       "parameters": {
-        "jsCode": "// Aggregate all 3 cards into a single item, then build the HTML email body.\nconst cards = $input.all().map(it => it.json).sort((a, b) => a.index - b.index);\n\nfunction renderCard(c) {\n  const hashtags = (c.hashtags || []).join(' ');\n  const img = c.imageUrl\n    ? `<img src=\"${c.imageUrl}\" style=\"width:100%;border-radius:12px;margin:8px 0\">`\n    : '';\n  return `\n    <div style=\"border:1px solid #eee;border-radius:12px;padding:20px;margin:16px 0;background:#fafafa\">\n      <div style=\"font-size:12px;color:#999;text-transform:uppercase;letter-spacing:0.5px\">Opportunity ${c.index}</div>\n      <h2 style=\"margin:8px 0 4px;font-size:20px;color:#111\">${c.headline}</h2>\n      <div style=\"font-size:13px;color:#666;margin-bottom:12px\"><b>Audience:</b> ${c.audience} · <b>Why now:</b> ${c.whyNow}</div>\n      ${img}\n      <p style=\"font-size:15px;line-height:1.55;color:#222;margin:12px 0\">${c.caption}</p>\n      <p style=\"font-size:13px;color:#0a66c2;margin:8px 0 0\">${hashtags}</p>\n      <details style=\"margin-top:12px;font-size:12px;color:#888\">\n        <summary style=\"cursor:pointer\">Strategist notes</summary>\n        <div style=\"margin-top:6px\"><b>Title:</b> ${c.title}</div>\n        <div><b>Angle:</b> ${c.angle}</div>\n        <div><b>Image prompt:</b> ${c.imagePrompt}</div>\n      </details>\n    </div>`;\n}\n\nconst date = new Date().toLocaleDateString('pt-BR', { day: '2-digit', month: 'long', year: 'numeric' });\n\nconst html = `\n<div style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;max-width:640px;margin:0 auto;padding:24px;background:#fff;color:#222\">\n  <div style=\"text-align:center;margin-bottom:8px\">\n    <div style=\"font-size:14px;color:#888;letter-spacing:1px\">WEEKLY CONTENT RADAR</div>\n    <h1 style=\"margin:8px 0;font-size:26px\">3 oportunidades pra essa semana</h1>\n    <div style=\"font-size:13px;color:#888\">${date}</div>\n  </div>\n  ${cards.map(renderCard).join('')}\n  <hr style=\"border:none;border-top:1px solid #eee;margin:32px 0\">\n  <p style=\"font-size:12px;color:#999;text-align:center\">Generated by weekly-content-radar · n8n + Claude + fal.ai</p>\n</div>`;\n\nreturn [{\n  json: {\n    cardCount: cards.length,\n    cards,\n    htmlBody: html,\n    runDate: new Date().toISOString(),\n  },\n}];"
+        "jsCode": "// Aggregate all 3 cards into a single item, then build the HTML email body.\nconst cards = $input.all().map(it => it.json).sort((a, b) => a.index - b.index);\nconst language = $env.RADAR_LANGUAGE || 'pt-BR';\nconst dateLabel = $env.RADAR_DATE_LABEL || '3 oportunidades pra essa semana';\n\nfunction renderCard(c) {\n  const hashtags = (c.hashtags || []).join(' ');\n  const img = c.imageUrl\n    ? `<img src=\"${c.imageUrl}\" style=\"width:100%;border-radius:12px;margin:8px 0\">`\n    : '';\n  return `\n    <div style=\"border:1px solid #eee;border-radius:12px;padding:20px;margin:16px 0;background:#fafafa\">\n      <div style=\"font-size:12px;color:#999;text-transform:uppercase;letter-spacing:0.5px\">Opportunity ${c.index}</div>\n      <h2 style=\"margin:8px 0 4px;font-size:20px;color:#111\">${c.headline}</h2>\n      <div style=\"font-size:13px;color:#666;margin-bottom:12px\"><b>Audience:</b> ${c.audience} · <b>Why now:</b> ${c.whyNow}</div>\n      ${img}\n      <p style=\"font-size:15px;line-height:1.55;color:#222;margin:12px 0\">${c.caption}</p>\n      <p style=\"font-size:13px;color:#0a66c2;margin:8px 0 0\">${hashtags}</p>\n      ${c.nextStep ? `<div style=\"margin-top:14px;padding:12px 14px;background:#fff7e6;border-left:3px solid #f5a623;border-radius:4px\"><div style=\"font-size:11px;color:#8a6500;text-transform:uppercase;letter-spacing:0.5px;font-weight:600;margin-bottom:4px\">📌 Next step</div><div style=\"font-size:14px;color:#333\">${c.nextStep}</div></div>` : ''}\n      ${(c.sources && c.sources.length) ? `<div style=\"margin-top:12px;font-size:12px;color:#888\"><b style=\"color:#666\">Sources:</b> ${c.sources.map((url, i) => `<a href=\"${url}\" style=\"color:#0a66c2;text-decoration:none;margin-right:8px\">[${i + 1}]</a>`).join('')}</div>` : ''}\n      <details style=\"margin-top:12px;font-size:12px;color:#888\">\n        <summary style=\"cursor:pointer\">Strategist notes</summary>\n        <div style=\"margin-top:6px\"><b>Title:</b> ${c.title}</div>\n        <div><b>Angle:</b> ${c.angle}</div>\n        <div><b>Image prompt:</b> ${c.imagePrompt}</div>\n      </details>\n    </div>`;\n}\n\nconst date = new Date().toLocaleDateString(language, { day: '2-digit', month: 'long', year: 'numeric' });\n\nconst html = `\n<div style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;max-width:640px;margin:0 auto;padding:24px;background:#fff;color:#222\">\n  <div style=\"text-align:center;margin-bottom:8px\">\n    <div style=\"font-size:14px;color:#888;letter-spacing:1px\">WEEKLY CONTENT RADAR</div>\n    <h1 style=\"margin:8px 0;font-size:26px\">${dateLabel}</h1>\n    <div style=\"font-size:13px;color:#888\">${date}</div>\n  </div>\n  ${cards.map(renderCard).join('')}\n  <hr style=\"border:none;border-top:1px solid #eee;margin:32px 0\">\n  <p style=\"font-size:12px;color:#999;text-align:center\">Generated by weekly-content-radar · n8n + Claude + Perplexity + fal.ai</p>\n</div>`;\n\nreturn [{\n  json: {\n    cardCount: cards.length,\n    cards,\n    htmlBody: html,\n    runDate: new Date().toISOString(),\n  },\n}];"
       },
       "id": "aggregate",
       "name": "Aggregate + Render Email",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [2020, 320]
+      "position": [2660, 320]
     },
     {
       "parameters": {
         "sendTo": "={{ $env.RADAR_RECIPIENT_EMAIL }}",
         "subject": "=Weekly Content Radar — {{ $json.cardCount }} opportunities for this week",
-        "emailFormat": "html",
         "message": "={{ $json.htmlBody }}",
         "options": {}
       },
       "id": "send-email",
-      "name": "Send Email Digest",
-      "type": "n8n-nodes-base.emailSend",
+      "name": "Gmail — Send Digest",
+      "type": "n8n-nodes-base.gmail",
       "typeVersion": 2.1,
-      "position": [2240, 320],
+      "position": [2880, 320],
       "credentials": {
-        "smtp": {
-          "id": "REPLACE_WITH_YOUR_SMTP_CREDENTIAL_ID",
-          "name": "REPLACE_WITH_YOUR_SMTP_CREDENTIAL_NAME"
+        "gmailOAuth2": {
+          "id": "REPLACE_WITH_YOUR_GMAIL_CREDENTIAL_ID",
+          "name": "Gmail OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build a flat row per card for the Google Sheets log (3 in, 3 out).\n// Token usage is pulled from the matching 'Claude — Write Copy' call so each\n// row carries its own per-opportunity cost signal.\nconst writeCopyCalls = $('Claude — Write Copy').all();\n\nconst now = new Date();\nconst timestamp = now.toISOString();\nconst runId = timestamp.split('.')[0];\n\nconst niche = $env.RADAR_NICHE || 'pet care, dog products, cat products, pet wellness';\nconst language = $env.RADAR_LANGUAGE || 'pt-BR';\nconst platform = $env.RADAR_PLATFORM || 'Instagram';\n\nreturn $input.all().map((item, idx) => {\n  const card = item.json;\n  const usage = writeCopyCalls[idx]?.json?.usage || {};\n  return {\n    json: {\n      'Timestamp': timestamp,\n      'Run ID': runId,\n      'Niche': niche,\n      'Language': language,\n      'Platform': platform,\n      'Opp #': card.index,\n      'Title': card.title || '',\n      'Headline': card.headline || '',\n      'Audience': card.audience || '',\n      'Why Now': card.whyNow || '',\n      'Caption': card.caption || '',\n      'Hashtags': (card.hashtags || []).join(' '),\n      'Image Prompt': card.imagePrompt || '',\n      'Image URL': card.imageUrl || '',\n      'Next Step': card.nextStep || '',\n      'Tokens In': usage.input_tokens || 0,\n      'Tokens Out': usage.output_tokens || 0,\n      'Status': card.imageUrl ? 'success' : 'success (no image)',\n    },\n  };\n});"
+      },
+      "id": "build-log-rows",
+      "name": "Code — Build Log Rows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2660, 480]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $env.SHEET_ID }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Runs Log",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "sheets-append",
+      "name": "Sheets — Append Log",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [2880, 480],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_WITH_YOUR_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets OAuth2"
         }
       }
     }
@@ -174,28 +312,46 @@
       "main": [[{ "node": "Perplexity — Weekly Scan", "type": "main", "index": 0 }]]
     },
     "Perplexity — Weekly Scan": {
+      "main": [[{ "node": "Sheets — Read Recent Topics", "type": "main", "index": 0 }]]
+    },
+    "Sheets — Read Recent Topics": {
+      "main": [[{ "node": "Code — Build Extract Body", "type": "main", "index": 0 }]]
+    },
+    "Code — Build Extract Body": {
       "main": [[{ "node": "Claude — Extract Top 3", "type": "main", "index": 0 }]]
     },
     "Claude — Extract Top 3": {
       "main": [[{ "node": "Parse + Split Opportunities", "type": "main", "index": 0 }]]
     },
     "Parse + Split Opportunities": {
+      "main": [[{ "node": "Code — Build Copy Body", "type": "main", "index": 0 }]]
+    },
+    "Code — Build Copy Body": {
       "main": [[{ "node": "Claude — Write Copy", "type": "main", "index": 0 }]]
     },
     "Claude — Write Copy": {
       "main": [[{ "node": "Parse Copy", "type": "main", "index": 0 }]]
     },
     "Parse Copy": {
-      "main": [[{ "node": "fal.ai — Generate Image", "type": "main", "index": 0 }]]
+      "main": [[{ "node": "Code — Build Image Body", "type": "main", "index": 0 }]]
     },
-    "fal.ai — Generate Image": {
+    "Code — Build Image Body": {
+      "main": [[{ "node": "fal.ai — Nano Banana 2", "type": "main", "index": 0 }]]
+    },
+    "fal.ai — Nano Banana 2": {
       "main": [[{ "node": "Build Card", "type": "main", "index": 0 }]]
     },
     "Build Card": {
-      "main": [[{ "node": "Aggregate + Render Email", "type": "main", "index": 0 }]]
+      "main": [[
+        { "node": "Aggregate + Render Email", "type": "main", "index": 0 },
+        { "node": "Code — Build Log Rows", "type": "main", "index": 0 }
+      ]]
     },
     "Aggregate + Render Email": {
-      "main": [[{ "node": "Send Email Digest", "type": "main", "index": 0 }]]
+      "main": [[{ "node": "Gmail — Send Digest", "type": "main", "index": 0 }]]
+    },
+    "Code — Build Log Rows": {
+      "main": [[{ "node": "Sheets — Append Log", "type": "main", "index": 0 }]]
     }
   },
   "settings": {
