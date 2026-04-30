@@ -1,0 +1,207 @@
+{
+  "name": "Weekly Content Radar (Pet Care demo)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * 1"
+            }
+          ]
+        }
+      },
+      "id": "cron-trigger",
+      "name": "Cron — Monday 8am",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 320]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.perplexity.ai/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Bearer {{ $env.PERPLEXITY_API_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"sonar\",\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"You are a market researcher. Surface the most relevant trends, viral moments, product launches and consumer behavior shifts from the past 7 days for the niche provided. Be specific. Cite sources.\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Niche: {{ $env.RADAR_NICHE || 'pet care, dog products, cat products, pet wellness' }}\\n\\nReturn the 8 most relevant signals from the past week. For each: a one-sentence summary and why it matters for a content team.\"\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "perplexity-search",
+      "name": "Perplexity — Weekly Scan",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [460, 320]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
+            { "name": "anthropic-version", "value": "2023-06-01" },
+            { "name": "content-type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"claude-sonnet-4-20250514\",\n  \"max_tokens\": 1500,\n  \"system\": \"You are a content strategist. Given recent web search results about a niche, identify the TOP 3 content opportunities a marketing team should act on this week.\\n\\nReturn ONLY a JSON object (no markdown fences, no prose) with this shape:\\n{\\n  \\\"opportunities\\\": [\\n    { \\\"title\\\": string (max 10 words, hook-driven),\\n      \\\"angle\\\": string (1 sentence — the unique narrative angle),\\n      \\\"audience\\\": string (1 short phrase — who this resonates with),\\n      \\\"why_now\\\": string (1 sentence — why this is timely THIS week) }\\n  ]\\n}\\n\\nRules:\\n- Pick opportunities that are DIFFERENT from each other in angle/audience.\\n- Avoid generic topics — be specific.\\n- Don't pick anything older than 7 days.\\n- Output must be a single parseable JSON object.\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"NICHE: {{ $env.RADAR_NICHE || 'pet care, dog products, cat products, pet wellness' }}\\n\\nWEEKLY SIGNALS (from web search):\\n\\n{{ $json.choices[0].message.content }}\\n\\nReturn the 3 best opportunities as JSON.\"\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "claude-extract",
+      "name": "Claude — Extract Top 3",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 320]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse Claude's JSON response and split into individual items so the\n// next nodes process each opportunity in turn.\nconst rawText = $input.first().json.content[0].text;\n\nlet parsed;\ntry {\n  parsed = JSON.parse(rawText);\n} catch (e) {\n  const cleaned = rawText.replace(/```json\\s*|```\\s*/g, '').trim();\n  parsed = JSON.parse(cleaned);\n}\n\nif (!parsed.opportunities || !Array.isArray(parsed.opportunities)) {\n  throw new Error('Expected { opportunities: [...] } from Claude. Got: ' + rawText.slice(0, 200));\n}\n\nreturn parsed.opportunities.map((opp, idx) => ({\n  json: {\n    index: idx + 1,\n    title: opp.title,\n    angle: opp.angle,\n    audience: opp.audience,\n    whyNow: opp.why_now,\n  },\n}));"
+      },
+      "id": "parse-opportunities",
+      "name": "Parse + Split Opportunities",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 320]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
+            { "name": "anthropic-version", "value": "2023-06-01" },
+            { "name": "content-type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"claude-sonnet-4-20250514\",\n  \"max_tokens\": 800,\n  \"system\": \"You are a senior copywriter. Generate ready-to-publish content for the given opportunity in the requested tone, platform and language.\\n\\nReturn ONLY a JSON object (no markdown fences, no prose) with these keys:\\n- headline (string, max 8 words, hook-driven)\\n- caption (string, 2-3 sentences sized for the target platform)\\n- hashtags (array of EXACTLY 5 strings, each starting with #)\\n- image_prompt (string, visual prompt for an AI image generator: specify subject, style, mood, lighting; produce a hero image that visualizes the headline)\\n\\nRules:\\n- Match the requested tone precisely.\\n- Write the text in the requested language.\\n- The image_prompt must be in English regardless of the post language (image models work best in English).\\n- Output must be a single parseable JSON object.\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"OPPORTUNITY\\n\\nTitle: {{ $json.title }}\\nAngle: {{ $json.angle }}\\nAudience: {{ $json.audience }}\\nWhy now: {{ $json.whyNow }}\\n\\nPLATFORM: {{ $env.RADAR_PLATFORM || 'Instagram' }}\\nTONE: {{ $env.RADAR_TONE || 'casual and warm' }}\\nLANGUAGE: {{ $env.RADAR_LANGUAGE || 'pt-BR' }}\\n\\nGenerate the JSON now.\"\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "claude-copy",
+      "name": "Claude — Write Copy",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1140, 320]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse Claude's copy JSON and forward original opportunity context.\nconst rawText = $input.first().json.content[0].text;\nlet copy;\ntry {\n  copy = JSON.parse(rawText);\n} catch (e) {\n  const cleaned = rawText.replace(/```json\\s*|```\\s*/g, '').trim();\n  copy = JSON.parse(cleaned);\n}\n\n// Pull the matching opportunity by index from the upstream split node.\nconst splitItems = $('Parse + Split Opportunities').all();\nconst myIndex = $itemIndex;\nconst opp = splitItems[myIndex].json;\n\nreturn [{\n  json: {\n    ...opp,\n    headline: copy.headline,\n    caption: copy.caption,\n    hashtags: copy.hashtags,\n    imagePrompt: copy.image_prompt,\n  },\n}];"
+      },
+      "id": "parse-copy",
+      "name": "Parse Copy",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 320]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://fal.run/fal-ai/flux/schnell",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "=Key {{ $env.FAL_API_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"prompt\": \"{{ $json.imagePrompt }}\",\n  \"image_size\": \"square_hd\",\n  \"num_images\": 1,\n  \"enable_safety_checker\": true\n}",
+        "options": {}
+      },
+      "id": "falai-image",
+      "name": "fal.ai — Generate Image",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1580, 320]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Bundle each opportunity into a single 'card' object ready for email rendering.\nconst img = $input.first().json;\nconst copy = $('Parse Copy').itemMatching($itemIndex).json;\n\nreturn [{\n  json: {\n    index: copy.index,\n    title: copy.title,\n    angle: copy.angle,\n    audience: copy.audience,\n    whyNow: copy.whyNow,\n    headline: copy.headline,\n    caption: copy.caption,\n    hashtags: copy.hashtags,\n    imageUrl: img.images && img.images[0] ? img.images[0].url : '',\n    imagePrompt: copy.imagePrompt,\n  },\n}];"
+      },
+      "id": "build-card",
+      "name": "Build Card",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1800, 320]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Aggregate all 3 cards into a single item, then build the HTML email body.\nconst cards = $input.all().map(it => it.json).sort((a, b) => a.index - b.index);\n\nfunction renderCard(c) {\n  const hashtags = (c.hashtags || []).join(' ');\n  const img = c.imageUrl\n    ? `<img src=\"${c.imageUrl}\" style=\"width:100%;border-radius:12px;margin:8px 0\">`\n    : '';\n  return `\n    <div style=\"border:1px solid #eee;border-radius:12px;padding:20px;margin:16px 0;background:#fafafa\">\n      <div style=\"font-size:12px;color:#999;text-transform:uppercase;letter-spacing:0.5px\">Opportunity ${c.index}</div>\n      <h2 style=\"margin:8px 0 4px;font-size:20px;color:#111\">${c.headline}</h2>\n      <div style=\"font-size:13px;color:#666;margin-bottom:12px\"><b>Audience:</b> ${c.audience} · <b>Why now:</b> ${c.whyNow}</div>\n      ${img}\n      <p style=\"font-size:15px;line-height:1.55;color:#222;margin:12px 0\">${c.caption}</p>\n      <p style=\"font-size:13px;color:#0a66c2;margin:8px 0 0\">${hashtags}</p>\n      <details style=\"margin-top:12px;font-size:12px;color:#888\">\n        <summary style=\"cursor:pointer\">Strategist notes</summary>\n        <div style=\"margin-top:6px\"><b>Title:</b> ${c.title}</div>\n        <div><b>Angle:</b> ${c.angle}</div>\n        <div><b>Image prompt:</b> ${c.imagePrompt}</div>\n      </details>\n    </div>`;\n}\n\nconst date = new Date().toLocaleDateString('pt-BR', { day: '2-digit', month: 'long', year: 'numeric' });\n\nconst html = `\n<div style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;max-width:640px;margin:0 auto;padding:24px;background:#fff;color:#222\">\n  <div style=\"text-align:center;margin-bottom:8px\">\n    <div style=\"font-size:14px;color:#888;letter-spacing:1px\">WEEKLY CONTENT RADAR</div>\n    <h1 style=\"margin:8px 0;font-size:26px\">3 oportunidades pra essa semana</h1>\n    <div style=\"font-size:13px;color:#888\">${date}</div>\n  </div>\n  ${cards.map(renderCard).join('')}\n  <hr style=\"border:none;border-top:1px solid #eee;margin:32px 0\">\n  <p style=\"font-size:12px;color:#999;text-align:center\">Generated by weekly-content-radar · n8n + Claude + fal.ai</p>\n</div>`;\n\nreturn [{\n  json: {\n    cardCount: cards.length,\n    cards,\n    htmlBody: html,\n    runDate: new Date().toISOString(),\n  },\n}];"
+      },
+      "id": "aggregate",
+      "name": "Aggregate + Render Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2020, 320]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $env.RADAR_RECIPIENT_EMAIL }}",
+        "subject": "=Weekly Content Radar — {{ $json.cardCount }} opportunities for this week",
+        "emailFormat": "html",
+        "message": "={{ $json.htmlBody }}",
+        "options": {}
+      },
+      "id": "send-email",
+      "name": "Send Email Digest",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [2240, 320],
+      "credentials": {
+        "smtp": {
+          "id": "REPLACE_WITH_YOUR_SMTP_CREDENTIAL_ID",
+          "name": "REPLACE_WITH_YOUR_SMTP_CREDENTIAL_NAME"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Cron — Monday 8am": {
+      "main": [[{ "node": "Perplexity — Weekly Scan", "type": "main", "index": 0 }]]
+    },
+    "Perplexity — Weekly Scan": {
+      "main": [[{ "node": "Claude — Extract Top 3", "type": "main", "index": 0 }]]
+    },
+    "Claude — Extract Top 3": {
+      "main": [[{ "node": "Parse + Split Opportunities", "type": "main", "index": 0 }]]
+    },
+    "Parse + Split Opportunities": {
+      "main": [[{ "node": "Claude — Write Copy", "type": "main", "index": 0 }]]
+    },
+    "Claude — Write Copy": {
+      "main": [[{ "node": "Parse Copy", "type": "main", "index": 0 }]]
+    },
+    "Parse Copy": {
+      "main": [[{ "node": "fal.ai — Generate Image", "type": "main", "index": 0 }]]
+    },
+    "fal.ai — Generate Image": {
+      "main": [[{ "node": "Build Card", "type": "main", "index": 0 }]]
+    },
+    "Build Card": {
+      "main": [[{ "node": "Aggregate + Render Email", "type": "main", "index": 0 }]]
+    },
+    "Aggregate + Render Email": {
+      "main": [[{ "node": "Send Email Digest", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "versionId": "1.0.0",
+  "tags": []
+}

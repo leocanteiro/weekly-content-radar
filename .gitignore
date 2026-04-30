@@ -1,0 +1,14 @@
+.DS_Store
+.idea/
+.vscode/
+*.log
+
+.env
+.env.local
+secrets.json
+credentials.json
+*.credentials.json
+
+# local test outputs
+outputs/
+test-runs/
